@@ -321,18 +321,11 @@ LAPI void *lumen_builtin_memcpy(LMABI_FUNC) {
 }
 
 LAPI void *lumen_builtin_memset(LMABI_FUNC) {
-  (void)argTypes;
   if (argc < 3 || argv[0] == nullptr || argv[1] == nullptr ||
       argv[2] == nullptr) {
     return nullptr;
   }
-  void *dst = *static_cast<void **>(argv[0]);
-  std::int32_t value = *static_cast<std::int32_t *>(argv[1]);
-  std::int32_t count = *static_cast<std::int32_t *>(argv[2]);
-  if (dst != nullptr && count > 0) {
-    std::memset(dst, static_cast<int>(value), static_cast<std::size_t>(count));
-  }
-  return dst;
+  return std::memset(argv[0], *(int *)argv[1], *(int *)argv[2]);
 }
 
 LAPI void *lumen_builtin_vec_from_raw(LMABI_FUNC) {

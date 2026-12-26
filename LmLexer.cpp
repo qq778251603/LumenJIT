@@ -11,14 +11,15 @@ std::vector<std::string> lumen::rpSymbol = {
 };
 
 std::vector<std::string> lumen::rpKeyword = {
-    "void",    "int",    "long",      "float",   "double",   "char",
-    "wchar_t", "bool",   "string",    "null",    "true",     "false",
-    "return",  "struct", "class",     "enum",    "const",    "static",
-    "if",      "else",   "while",     "for",     "break",    "continue",
-    "switch",  "case",   "short",     "default", "fn",       "let",
-    "this",    "malloc", "free",      "sizeof",  "print",    "println",
-    "input",   "memcpy", "new",       "delete",  "import",   "from",
-    "typedef", "_cdecl", "__stdcall", "__cdecl", "unsigned", "signed",
+    "void",     "int",     "long",   "float",     "double",  "char",
+    "wchar_t",  "bool",    "string", "null",      "true",    "false",
+    "return",   "struct",  "class",  "enum",      "const",   "static",
+    "union",    "if",      "else",   "while",     "for",     "break",
+    "continue", "switch",  "case",   "short",     "default", "fn",
+    "let",      "this",    "malloc", "free",      "sizeof",  "print",
+    "println",  "input",   "memcpy", "new",       "delete",  "import",
+    "from",     "typedef", "_cdecl", "__stdcall", "__cdecl", "unsigned",
+    "signed",
 };
 
 namespace {

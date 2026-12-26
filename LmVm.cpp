@@ -145,6 +145,7 @@ struct VMValue {
   std::uint8_t inlineLen = 0;
   char inlineData[8] = {};
   std::shared_ptr<TypeRef> element;
+  std::int64_t fixedLength = -1;
   union {
     std::int64_t i;
     double d;
@@ -2289,10 +2290,12 @@ struct LmVm::Impl {
     return self->rawOf(r);
   }
 
-  lumen::jit::NativeTramp nativeTrampFor(const lumen::NativeSig &sig) {
+  lumen::jit::NativeTramp nativeTrampFor(const lumen::NativeSig &sig,
+                                         bool sret = false) {
     std::string key = std::to_string(static_cast<int>(sig.conv)) + "|" +
                       std::to_string(static_cast<int>(sig.ret.kind)) + ":" +
-                      std::to_string(sig.ret.structId);
+                      std::to_string(sig.ret.structId) + "|" +
+                      (sret ? "1" : "0");
     for (const TypeRef &t : sig.params) {
       key += "," + std::to_string(static_cast<int>(t.kind)) + ":" +
              std::to_string(t.structId);
@@ -2301,7 +2304,8 @@ struct LmVm::Impl {
     if (it != nativeTramps_.end()) {
       return it->second;
     }
-    lumen::jit::NativeTramp tr = lumen::jit::buildNativeTramp(sig, jitRuntime);
+    lumen::jit::NativeTramp tr =
+        lumen::jit::buildNativeTramp(sig, jitRuntime, sret);
     nativeTramps_.emplace(key, tr);
     return tr;
   }
@@ -2451,14 +2455,29 @@ struct LmVm::Impl {
     if (handle == 0) {
       return 0;
     }
-    lumen::jit::NativeTramp tr = self->nativeTrampFor(sig);
+    std::size_t retSize = 0;
+    if (sig.ret.kind == ValueKind::Struct && sig.ret.structId >= 0 &&
+        static_cast<std::size_t>(sig.ret.structId) < prog->structs.size()) {
+      retSize = prog->structs[static_cast<std::size_t>(sig.ret.structId)].size;
+    }
+
+#if defined(_WIN64)
+    const bool sret = sig.ret.kind == ValueKind::Struct && retSize > 8;
+#else
+    const bool sret = false;
+#endif
+    std::size_t structAddr = 0;
+    if (sret) {
+      structAddr = self->allocStruct(sig.ret.structId);
+    }
+    lumen::jit::NativeTramp tr = self->nativeTrampFor(sig, sret);
     if (tr == nullptr) {
       return 0;
     }
 
     std::vector<std::int64_t> converted;
     const std::int64_t *callArgs = args;
-    bool needConvert = false;
+    bool needConvert = sret;
     for (std::size_t i = 0; i < sig.params.size(); ++i) {
       ValueKind k = sig.params[i].kind;
       if (k == ValueKind::String || k == ValueKind::Ptr ||
@@ -2468,11 +2487,15 @@ struct LmVm::Impl {
       }
     }
     if (needConvert) {
-      converted.assign(args, args + sig.params.size());
+      converted.resize(sig.params.size() + (sret ? 1 : 0));
+      if (sret) {
+        converted[0] = static_cast<std::int64_t>(structAddr);
+      }
       for (std::size_t i = 0; i < sig.params.size(); ++i) {
+        const std::size_t out = i + (sret ? 1 : 0);
 
-        converted[i] = self->resolveNativeArgRaw(args[i]);
-        converted[i] = self->cArgValue(converted[i], sig.params[i]);
+        converted[out] = self->resolveNativeArgRaw(args[i]);
+        converted[out] = self->cArgValue(converted[out], sig.params[i]);
       }
       callArgs = converted.data();
     }
@@ -2490,6 +2513,19 @@ struct LmVm::Impl {
     }
     for (std::size_t i = 0; i < sig.params.size(); ++i) {
       self->markNativeOutputPointer(args[i]);
+    }
+
+    if (sig.ret.kind == ValueKind::Struct) {
+      if (sret) {
+        rv = static_cast<std::int64_t>(structAddr);
+      } else {
+        std::size_t sz = retSize > 0 ? retSize : 8;
+        std::size_t addr = self->allocStruct(sig.ret.structId);
+        if (sz > 0 && sz <= 8) {
+          std::memcpy(reinterpret_cast<void *>(addr), &rv, sz);
+        }
+        rv = static_cast<std::int64_t>(addr);
+      }
     }
     return rv;
   }
@@ -3374,6 +3410,19 @@ struct LmVm::Impl {
     return headerAddr;
   }
 
+  std::size_t allocInlineFixedArray(std::uint32_t count,
+                                    const TypeRef &element) {
+    TypeRef fixed = TypeRef::arrayOf(element);
+    fixed.arrayLength = count;
+    const std::uint32_t bytes = vmCSizeOf(fixed);
+    std::size_t data = allocate(bytes > 0 ? bytes : 1);
+    if (bytes > 0) {
+      std::memset(reinterpret_cast<void *>(data), 0, bytes);
+    }
+    initInlineArray(data, fixed);
+    return data;
+  }
+
   VMValue defaultValueFor(const TypeRef &t) {
     switch (t.kind) {
     case ValueKind::String:
@@ -3384,10 +3433,12 @@ struct LmVm::Impl {
     case ValueKind::Array: {
       std::uint32_t count =
           t.arrayLength >= 0 ? static_cast<std::uint32_t>(t.arrayLength) : 0;
-      std::size_t headerAddr = allocFixedArray(
-          count, t.element ? *t.element : TypeRef(ValueKind::Void));
-      VMValue value = VMValue::fromAddr(headerAddr, ValueKind::Array);
+      VMValue value = VMValue::fromAddr(
+          allocInlineFixedArray(count, t.element ? *t.element
+                                                 : TypeRef(ValueKind::Void)),
+          ValueKind::Array);
       value.element = t.element;
+      value.fixedLength = count;
       return value;
     }
     case ValueKind::Float:
@@ -3900,42 +3951,137 @@ struct LmVm::Impl {
     return stringAt(v.addr);
   }
 
-  std::size_t allocStruct(std::int32_t id) {
-    if (id < 0 || static_cast<std::size_t>(id) >= program().structs.size()) {
-      return allocate(1);
+  std::uint32_t vmCSizeOf(const TypeRef &t, int depth = 0) const {
+    if (t.kind == ValueKind::Array && t.arrayLength >= 0 && t.element &&
+        depth < 16) {
+      return static_cast<std::uint32_t>(t.arrayLength) *
+             vmCSizeOf(*t.element, depth + 1);
     }
-    const StructInfo &info = program().structs[static_cast<std::size_t>(id)];
-    std::size_t addr = allocate(info.size);
-    if (info.size > 0) {
-      std::memset(reinterpret_cast<void *>(addr), 0, info.size);
+    if (t.kind == ValueKind::Struct && t.structId >= 0 && depth < 16 &&
+        static_cast<std::size_t>(t.structId) < program().structs.size()) {
+      return program().structs[static_cast<std::size_t>(t.structId)].size;
     }
+    return vmTypeSize(t);
+  }
+  static bool isInlineAggregate(const TypeRef &t) {
+    return t.kind == ValueKind::Struct ||
+           (t.kind == ValueKind::Array && t.arrayLength >= 0);
+  }
+  static bool isSignedIntegerKind(ValueKind k) {
+    return k == ValueKind::Byte || k == ValueKind::Short ||
+           k == ValueKind::Int || k == ValueKind::Long ||
+           k == ValueKind::LongLong;
+  }
 
-    if (info.hasVptr && info.size >= 8) {
-      write<std::int64_t>(addr, ensureVtableId(&program(), id));
+  std::uint64_t readBitUnit(std::size_t addr, const TypeRef &t) const {
+
+    VMValue p = VMValue::fromHostPointer(reinterpret_cast<void *>(addr),
+                                         ValueKind::Ptr);
+    switch (vmTypeSize(t)) {
+    case 1:
+      return readFrom<std::uint8_t>(p);
+    case 2:
+      return readFrom<std::uint16_t>(p);
+    case 4:
+      return readFrom<std::uint32_t>(p);
+    default:
+      return readFrom<std::uint64_t>(p);
     }
-    for (const FieldInfo &f : info.fields) {
+  }
+  void writeBitUnit(std::size_t addr, const TypeRef &t, std::uint64_t unit) {
+    VMValue p = VMValue::fromHostPointer(reinterpret_cast<void *>(addr),
+                                         ValueKind::Ptr);
+    switch (vmTypeSize(t)) {
+    case 1:
+      writeTo<std::uint8_t>(p, static_cast<std::uint8_t>(unit));
+      break;
+    case 2:
+      writeTo<std::uint16_t>(p, static_cast<std::uint16_t>(unit));
+      break;
+    case 4:
+      writeTo<std::uint32_t>(p, static_cast<std::uint32_t>(unit));
+      break;
+    default:
+      writeTo<std::uint64_t>(p, unit);
+      break;
+    }
+  }
+  VMValue readBitfield(std::size_t addr, const TypeRef &t,
+                       std::uint8_t bitOffset, std::uint8_t bitWidth) const {
+    std::uint64_t mask = bitWidth >= 64 ? ~0ULL : ((1ULL << bitWidth) - 1);
+    std::uint64_t v = (readBitUnit(addr, t) >> bitOffset) & mask;
+    if (isSignedIntegerKind(t.kind) && bitWidth > 0 && bitWidth < 64 &&
+        ((v >> (bitWidth - 1)) & 1)) {
+      v |= ~mask;
+    }
+    return VMValue::fromInt(static_cast<std::int64_t>(v), t.kind);
+  }
+  void writeBitfield(std::size_t addr, const TypeRef &t, std::uint8_t bitOffset,
+                     std::uint8_t bitWidth, std::int64_t value) {
+    std::uint64_t mask = bitWidth >= 64 ? ~0ULL : ((1ULL << bitWidth) - 1);
+    std::uint64_t unit = readBitUnit(addr, t);
+    unit = (unit & ~(mask << bitOffset)) |
+           ((static_cast<std::uint64_t>(value) & mask) << bitOffset);
+    writeBitUnit(addr, t, unit);
+  }
+
+  void initInlineArray(std::size_t addr, const TypeRef &t) {
+    if (!t.element || t.arrayLength <= 0) {
+      return;
+    }
+    const TypeRef &e = *t.element;
+    const std::uint32_t es = vmCSizeOf(e);
+    for (std::int64_t i = 0; i < t.arrayLength; ++i) {
+      std::size_t a = addr + static_cast<std::size_t>(i) * es;
+      if (e.kind == ValueKind::String) {
+        write<std::size_t>(a, makeString(""));
+      } else if (e.kind == ValueKind::Array && e.arrayLength >= 0) {
+        initInlineArray(a, e);
+      } else if (e.kind == ValueKind::Array) {
+        std::size_t h = allocate(sizeof(ArrayHeader));
+        ArrayHeader header{};
+        header.elemSize = e.element ? vmTypeSize(*e.element) : 8;
+        write<ArrayHeader>(h, header);
+        write<std::size_t>(a, h);
+      } else if (e.kind == ValueKind::Struct) {
+        initInlineStruct(a, e.structId);
+      }
+    }
+  }
+  void initInlineStruct(std::size_t addr, std::int32_t sid) {
+    if (sid < 0 || static_cast<std::size_t>(sid) >= program().structs.size()) {
+      return;
+    }
+    const StructInfo &info = program().structs[static_cast<std::size_t>(sid)];
+    const std::size_t count =
+        info.isUnion ? (info.fields.empty() ? 0 : 1) : info.fields.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const FieldInfo &f = info.fields[i];
+      std::size_t faddr = addr + f.offset;
+      if (f.isBitfield) {
+        if (f.hasDefault) {
+          writeBitfield(faddr, f.type, f.bitOffset, f.bitWidth, f.defaultInt);
+        }
+        continue;
+      }
       if (f.type.kind == ValueKind::String) {
-        write<std::size_t>(addr + f.offset, makeString(""));
-      } else if (f.type.kind == ValueKind::Struct) {
-        write<std::size_t>(addr + f.offset, allocStruct(f.type.structId));
+        write<std::size_t>(faddr,
+                           makeString(f.hasDefault ? f.defaultString : ""));
+      } else if (f.type.kind == ValueKind::Array && f.type.arrayLength >= 0) {
+        initInlineArray(faddr, f.type);
       } else if (f.type.kind == ValueKind::Array) {
-
-        std::size_t headerAddr = allocate(sizeof(ArrayHeader));
+        std::size_t h = allocate(sizeof(ArrayHeader));
         ArrayHeader header{};
         header.elemSize = f.type.element ? vmTypeSize(*f.type.element) : 8;
-        header.capacity = f.type.arrayLength >= 0 ? f.type.arrayLength : 0;
-        header.size = 0;
-        write<ArrayHeader>(headerAddr, header);
-        write<std::size_t>(addr + f.offset, headerAddr);
-      }
-      if (f.hasDefault) {
-        VMValue target =
-            VMValue::fromAddr(addr + f.offset, f.type.kind, f.type.structId);
-        if (f.type.kind == ValueKind::String) {
-          write<std::size_t>(addr + f.offset, makeString(f.defaultString));
-        } else if (f.defaultKind == ValueKind::Float ||
-                   f.defaultKind == ValueKind::Double ||
-                   f.defaultKind == ValueKind::LongDouble) {
+        write<ArrayHeader>(h, header);
+        write<std::size_t>(faddr, h);
+      } else if (f.type.kind == ValueKind::Struct) {
+        initInlineStruct(faddr, f.type.structId);
+      } else if (f.hasDefault) {
+        VMValue target = VMValue::fromAddr(faddr, f.type.kind, f.type.structId);
+        if (f.defaultKind == ValueKind::Float ||
+            f.defaultKind == ValueKind::Double ||
+            f.defaultKind == ValueKind::LongDouble) {
           writeTyped(target, f.type,
                      VMValue::fromDouble(f.defaultDouble, f.defaultKind));
         } else {
@@ -3944,6 +4090,22 @@ struct LmVm::Impl {
         }
       }
     }
+  }
+
+  std::size_t allocStruct(std::int32_t id) {
+    if (id < 0 || static_cast<std::size_t>(id) >= program().structs.size()) {
+      return allocate(1);
+    }
+    const StructInfo &info = program().structs[static_cast<std::size_t>(id)];
+    std::size_t addr = allocate(info.size > 0 ? info.size : 1);
+    if (info.size > 0) {
+      std::memset(reinterpret_cast<void *>(addr), 0, info.size);
+    }
+    if (info.hasVptr && info.size >= 8) {
+      write<std::int64_t>(addr, ensureVtableId(&program(), id));
+    }
+
+    initInlineStruct(addr, id);
     return addr;
   }
 
@@ -3997,6 +4159,62 @@ struct LmVm::Impl {
     return newHeader;
   }
 
+  void cloneInlineContents(std::size_t src, std::size_t dst, const TypeRef &t) {
+    if (t.kind == ValueKind::Struct && t.structId >= 0 &&
+        static_cast<std::size_t>(t.structId) < program().structs.size()) {
+      const StructInfo &info =
+          program().structs[static_cast<std::size_t>(t.structId)];
+      const std::size_t count =
+          info.isUnion ? (info.fields.empty() ? 0 : 1) : info.fields.size();
+      for (std::size_t i = 0; i < count; ++i) {
+        const FieldInfo &f = info.fields[i];
+        if (f.isBitfield) {
+          continue;
+        }
+        std::size_t fs = src + f.offset;
+        std::size_t fd = dst + f.offset;
+        if (f.type.kind == ValueKind::String) {
+          write<std::size_t>(fd, cloneStringData(read<std::size_t>(fs)));
+        } else if (f.type.kind == ValueKind::Array && f.type.arrayLength >= 0) {
+          cloneInlineContents(fs, fd, f.type);
+        } else if (f.type.kind == ValueKind::Array) {
+          write<std::size_t>(
+              fd, cloneArrayData(read<std::size_t>(fs),
+                                 f.type.element ? *f.type.element
+                                                : TypeRef(ValueKind::Void)));
+        } else if (f.type.kind == ValueKind::Struct) {
+          cloneInlineContents(fs, fd, f.type);
+        }
+      }
+    } else if (t.kind == ValueKind::Array && t.arrayLength >= 0 && t.element) {
+      const std::uint32_t es = vmCSizeOf(*t.element);
+      for (std::int64_t i = 0; i < t.arrayLength; ++i) {
+        cloneInlineContents(src + static_cast<std::size_t>(i) * es,
+                            dst + static_cast<std::size_t>(i) * es, *t.element);
+      }
+    }
+  }
+  std::size_t cloneInline(std::size_t src, const TypeRef &t) {
+    const std::uint32_t bytes = vmCSizeOf(t);
+    std::size_t dst = allocate(bytes > 0 ? bytes : 1);
+    if (bytes > 0) {
+      std::vector<unsigned char> buffer(bytes);
+      readBytes(src, buffer.data(), bytes);
+      writeBytes(dst, buffer.data(), bytes);
+    }
+    cloneInlineContents(src, dst, t);
+    return dst;
+  }
+  void copyInlineInto(std::size_t src, std::size_t dst, const TypeRef &t) {
+    const std::uint32_t bytes = vmCSizeOf(t);
+    if (bytes > 0 && src != dst) {
+      std::vector<unsigned char> buffer(bytes);
+      readBytes(src, buffer.data(), bytes);
+      writeBytes(dst, buffer.data(), bytes);
+    }
+    cloneInlineContents(dst, dst, t);
+  }
+
   std::size_t cloneStructData(std::size_t src, std::int32_t sid) {
     if (src == 0 || sid < 0 ||
         static_cast<std::size_t>(sid) >= program().structs.size()) {
@@ -4009,29 +4227,7 @@ struct LmVm::Impl {
       readBytes(src, buffer.data(), info.size);
       writeBytes(dst, buffer.data(), info.size);
     }
-    for (const FieldInfo &f : info.fields) {
-      std::size_t fieldSrc = src + f.offset;
-      switch (runtimeKind(f.type.kind)) {
-      case ValueKind::String:
-        write<std::size_t>(dst + f.offset,
-                           cloneStringData(read<std::size_t>(fieldSrc)));
-        break;
-      case ValueKind::Struct:
-        write<std::size_t>(
-            dst + f.offset,
-            cloneStructData(read<std::size_t>(fieldSrc), f.type.structId));
-        break;
-      case ValueKind::Array:
-        write<std::size_t>(dst + f.offset,
-                           cloneArrayData(read<std::size_t>(fieldSrc),
-                                          f.type.element
-                                              ? *f.type.element
-                                              : TypeRef(ValueKind::Void)));
-        break;
-      default:
-        break;
-      }
-    }
+    cloneInlineContents(src, dst, TypeRef(ValueKind::Struct, sid));
     return dst;
   }
 
@@ -4048,6 +4244,13 @@ struct LmVm::Impl {
       return VMValue::fromAddr(cloneStructData(src.addr, t.structId),
                                ValueKind::Struct, t.structId);
     case ValueKind::Array: {
+      if (t.arrayLength >= 0) {
+        VMValue out =
+            VMValue::fromAddr(cloneInline(src.addr, t), ValueKind::Array);
+        out.element = t.element;
+        out.fixedLength = t.arrayLength;
+        return out;
+      }
       VMValue out = VMValue::fromAddr(
           cloneArrayData(src.addr,
                          t.element ? *t.element : TypeRef(ValueKind::Void)),
@@ -4235,6 +4438,9 @@ struct LmVm::Impl {
                                ValueKind::Array);
       }
       value.element = t.element;
+      if (t.arrayLength >= 0) {
+        value.fixedLength = t.arrayLength;
+      }
       return value;
     }
     default:
@@ -5954,6 +6160,8 @@ struct LmVm::Impl {
           &&op_CallVirt,
           &&op_FieldAddress,
           &&op_CloneValue,
+          &&op_BitFieldLoad,
+          &&op_BitFieldStore,
       };
       goto *dispatch[static_cast<std::size_t>(op)];
     op_PushConst: {
@@ -6061,7 +6269,19 @@ struct LmVm::Impl {
       TypeRef t = readTypeOperand(r);
       std::uint32_t offset = r.u32();
       VMValue base = resolveLocal(st.pop());
-      st.push(readTyped(offsetPointer(base, offset), t));
+      VMValue addr = offsetPointer(base, offset);
+      if (isInlineAggregate(t)) {
+
+        addr.kind = t.kind;
+        addr.structId = t.structId;
+        addr.fixedLength = t.kind == ValueKind::Array ? t.arrayLength : -1;
+        if (t.element) {
+          addr.element = t.element;
+        }
+        st.push(addr);
+      } else {
+        st.push(readTyped(addr, t));
+      }
       goto dispatch_next;
     }
     op_FieldStore: {
@@ -6069,7 +6289,36 @@ struct LmVm::Impl {
       std::uint32_t offset = r.u32();
       VMValue value = st.pop();
       VMValue base = resolveLocal(st.pop());
-      writeTyped(offsetPointer(base, offset), t, value);
+      VMValue addr = offsetPointer(base, offset);
+      if (isInlineAggregate(t)) {
+        VMValue src = resolveLocal(value);
+        if (src.addr != 0) {
+          copyInlineInto(src.addr, addr.addr, t);
+        }
+      } else {
+        writeTyped(addr, t, value);
+      }
+      goto dispatch_next;
+    }
+    op_BitFieldLoad: {
+      TypeRef t = readTypeOperand(r);
+      std::uint32_t offset = r.u32();
+      std::uint8_t bitOffset = r.u8();
+      std::uint8_t bitWidth = r.u8();
+      VMValue base = resolveLocal(st.pop());
+      st.push(readBitfield(offsetPointer(base, offset).addr, t, bitOffset,
+                           bitWidth));
+      goto dispatch_next;
+    }
+    op_BitFieldStore: {
+      TypeRef t = readTypeOperand(r);
+      std::uint32_t offset = r.u32();
+      std::uint8_t bitOffset = r.u8();
+      std::uint8_t bitWidth = r.u8();
+      VMValue value = st.pop();
+      VMValue base = resolveLocal(st.pop());
+      writeBitfield(offsetPointer(base, offset).addr, t, bitOffset, bitWidth,
+                    toInt(value));
       goto dispatch_next;
     }
     op_FieldAddress: {
@@ -6079,6 +6328,7 @@ struct LmVm::Impl {
       addr.kind = ValueKind::Ptr;
       addr.structId = -1;
       addr.element = nullptr;
+      addr.fixedLength = -1;
       st.push(addr);
       goto dispatch_next;
     }
@@ -6088,7 +6338,16 @@ struct LmVm::Impl {
       VMValue base = resolveLocal(st.pop());
       VMValue ptr;
       std::uint32_t elemSize = 8;
-      if (base.kind == ValueKind::Array) {
+      bool inlineElem = false;
+      if (base.kind == ValueKind::Array && base.fixedLength >= 0) {
+
+        ptr = base;
+        elemSize = vmCSizeOf(t);
+        if (elemSize == 0) {
+          elemSize = 1;
+        }
+        inlineElem = isInlineAggregate(t);
+      } else if (base.kind == ValueKind::Array) {
         ArrayHeader header = readArrayHeaderFast(base);
         ptr = arrayDataPointer(header);
         elemSize = header.elemSize;
@@ -6103,19 +6362,19 @@ struct LmVm::Impl {
           st.push(VMValue::fromInt(byte, t.kind));
           goto dispatch_next;
         }
-        if (base.kind == ValueKind::String) {
-          ptr = base;
-        } else {
-          ptr = base;
-        }
-        elemSize = vmTypeSize(t);
+        ptr = base;
+        elemSize = isInlineAggregate(t) ? vmCSizeOf(t) : vmTypeSize(t);
         if (elemSize == 0) {
           elemSize = 1;
         }
+        inlineElem = isInlineAggregate(t);
       }
-      st.push(readTyped(
-          offsetPointer(ptr, static_cast<std::size_t>(toInt(index)) * elemSize),
-          t));
+      VMValue elem =
+          offsetPointer(ptr, static_cast<std::size_t>(toInt(index)) * elemSize);
+      if (inlineElem) {
+        elem.kind = ValueKind::Ptr;
+      }
+      st.push(readTyped(elem, t));
       goto dispatch_next;
     }
     op_IndexAddress: {
@@ -6124,7 +6383,13 @@ struct LmVm::Impl {
       VMValue base = resolveLocal(st.pop());
       VMValue ptr;
       std::uint32_t elemSize = 8;
-      if (base.kind == ValueKind::Array) {
+      if (base.kind == ValueKind::Array && base.fixedLength >= 0) {
+        ptr = base;
+        elemSize = vmCSizeOf(t);
+        if (elemSize == 0) {
+          elemSize = 1;
+        }
+      } else if (base.kind == ValueKind::Array) {
         ArrayHeader header = readArrayHeaderFast(base);
         ptr = arrayDataPointer(header);
         elemSize = header.elemSize;
@@ -6134,7 +6399,7 @@ struct LmVm::Impl {
         elemSize = 1;
       } else {
         ptr = base;
-        elemSize = vmTypeSize(t);
+        elemSize = isInlineAggregate(t) ? vmCSizeOf(t) : vmTypeSize(t);
         if (elemSize == 0) {
           elemSize = 1;
         }
@@ -6146,6 +6411,9 @@ struct LmVm::Impl {
       if (t.kind == ValueKind::Array && t.element) {
         ref.element = t.element;
       }
+      if (t.kind == ValueKind::Array && t.arrayLength >= 0) {
+        ref.fixedLength = t.arrayLength;
+      }
       st.push(ref);
       goto dispatch_next;
     }
@@ -6156,24 +6424,37 @@ struct LmVm::Impl {
       VMValue base = resolveLocal(st.pop());
       VMValue ptr;
       std::uint32_t elemSize = 8;
-      if (base.kind == ValueKind::Array) {
+      bool inlineElem = false;
+      if (base.kind == ValueKind::Array && base.fixedLength >= 0) {
+        ptr = base;
+        elemSize = vmCSizeOf(t);
+        if (elemSize == 0) {
+          elemSize = 1;
+        }
+        inlineElem = isInlineAggregate(t);
+      } else if (base.kind == ValueKind::Array) {
         ArrayHeader header = readArrayHeaderFast(base);
         ptr = arrayDataPointer(header);
         elemSize = header.elemSize;
       } else {
-        if (base.kind == ValueKind::String) {
-          ptr = base;
-        } else {
-          ptr = base;
-        }
-        elemSize = vmTypeSize(t);
+        ptr = base;
+        elemSize = isInlineAggregate(t) ? vmCSizeOf(t) : vmTypeSize(t);
         if (elemSize == 0) {
           elemSize = 1;
         }
+        inlineElem = isInlineAggregate(t);
       }
-      writeTyped(
-          offsetPointer(ptr, static_cast<std::size_t>(toInt(index)) * elemSize),
-          t, value);
+      VMValue elem =
+          offsetPointer(ptr, static_cast<std::size_t>(toInt(index)) * elemSize);
+      if (inlineElem) {
+
+        VMValue src = resolveLocal(value);
+        if (src.addr != 0) {
+          copyInlineInto(src.addr, elem.addr, t);
+        }
+      } else {
+        writeTyped(elem, t, value);
+      }
       goto dispatch_next;
     }
     op_Bin: {
@@ -6791,9 +7072,10 @@ struct LmVm::Impl {
     op_MakeFixedArray: {
       std::uint8_t count = r.u8();
       TypeRef element = readTypeOperand(r);
-      std::size_t headerAddr = allocFixedArray(count, element);
-      VMValue value = VMValue::fromAddr(headerAddr, ValueKind::Array);
+      std::size_t data = allocInlineFixedArray(count, element);
+      VMValue value = VMValue::fromAddr(data, ValueKind::Array);
       value.element = std::make_shared<TypeRef>(element);
+      value.fixedLength = count;
       st.push(value);
       goto dispatch_next;
     }
@@ -6834,6 +7116,10 @@ struct LmVm::Impl {
           base.element->kind == ValueKind::WChar) {
         st.push(VMValue::fromInt(
             static_cast<std::int64_t>(wideStringLength(base)), ValueKind::Int));
+        goto dispatch_next;
+      }
+      if (base.kind == ValueKind::Array && base.fixedLength >= 0) {
+        st.push(VMValue::fromInt(base.fixedLength, ValueKind::Int));
         goto dispatch_next;
       }
       ArrayHeader header = readArrayHeaderFast(base);
@@ -6889,6 +7175,17 @@ struct LmVm::Impl {
       VMValue src = resolveLocal(st.pop());
       if (src.kind != ValueKind::Array) {
         st.push(src);
+        goto dispatch_next;
+      }
+      if (src.fixedLength >= 0) {
+        TypeRef fixed = TypeRef::arrayOf(
+            src.element ? *src.element : TypeRef(ValueKind::Void));
+        fixed.arrayLength = src.fixedLength;
+        VMValue out =
+            VMValue::fromAddr(cloneInline(src.addr, fixed), ValueKind::Array);
+        out.element = src.element;
+        out.fixedLength = src.fixedLength;
+        st.push(out);
         goto dispatch_next;
       }
       ArrayHeader header = readArrayHeaderFast(src);
@@ -7337,6 +7634,13 @@ struct LmVm::Impl {
         v = VMValue::fromHostPointer(p, ValueKind::Struct, storage.structId);
         break;
       case ValueKind::Array: {
+        if (t.arrayLength >= 0) {
+
+          v = VMValue::fromHostPointer(p, ValueKind::Array);
+          v.element = t.element;
+          v.fixedLength = t.arrayLength;
+          break;
+        }
 
         ArrayHeader header{};
         if (p != nullptr) {
@@ -7518,6 +7822,10 @@ struct LmVm::Impl {
       return "CopyArray";
     case Op::CloneValue:
       return "CloneValue";
+    case Op::BitFieldLoad:
+      return "BitFieldLoad";
+    case Op::BitFieldStore:
+      return "BitFieldStore";
     case Op::ArrayPop:
       return "ArrayPop";
     case Op::ArrayInsert:
@@ -7802,6 +8110,15 @@ struct LmVm::Impl {
         line << t << " +" << off;
         break;
       }
+      case Op::BitFieldLoad:
+      case Op::BitFieldStore: {
+        std::string t = typeName(disasmTypeOperand(r));
+        std::uint32_t off = r.u32();
+        std::uint32_t bo = r.u8();
+        std::uint32_t bw = r.u8();
+        line << t << " +" << off << " bit " << bo << ":" << bw;
+        break;
+      }
       case Op::NumCast:
       case Op::Cast: {
         line << typeName(disasmTypeOperand(r));
@@ -8057,9 +8374,7 @@ bool LmVm::loadLibrary(library libstruct) {
 std::string LmVm::getByteCodeText(std::vector<unsigned char> byteCode) {
 
   Program prog;
-  if (!deserializeProgram(byteCode, prog)) {
-    return "<invalid bytecode: deserialization failed>\n";
-  }
+
   std::ostringstream out;
   out << "; constants: " << prog.constants.size() << "\n";
   for (std::size_t i = 0; i < prog.constants.size(); ++i) {

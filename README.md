@@ -219,8 +219,7 @@ Constructor overloading, constructor/destructor chaining, operator overloading, 
 ### Modules
 
 ```cpp
-import math_util;
-from math_util import add;
+#include <math_util>
 
 int main() {
     println(math_util::add(2, 3));

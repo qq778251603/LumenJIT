@@ -347,7 +347,10 @@ enum class Op : std::uint8_t {
   ArrayResize,
   CallVirt,
   FieldAddress,
-  CloneValue
+  CloneValue,
+
+  BitFieldLoad,
+  BitFieldStore
 };
 
 std::size_t instructionLength(const std::vector<std::uint8_t> &code,
@@ -393,6 +396,10 @@ struct FieldInfo {
   double defaultDouble = 0.0;
   std::string defaultString;
   AccessLevel access = AccessLevel::Public;
+
+  bool isBitfield = false;
+  std::uint8_t bitOffset = 0;
+  std::uint8_t bitWidth = 0;
 };
 
 struct StructInfo {
@@ -411,6 +418,7 @@ struct StructInfo {
   std::vector<std::int32_t> vtable;
   std::unordered_map<std::string, std::int32_t> virtualSlots;
   bool isClass = false;
+  bool isUnion = false;
 };
 
 struct Signature {
@@ -446,6 +454,11 @@ struct FunctionInfo {
   std::vector<std::int64_t> paramDefaults;
   std::vector<DefaultArgExpr> paramDefaultExprs;
 };
+
+inline bool isInlineAggregate(const TypeRef &t) {
+  return t.kind == ValueKind::Struct ||
+         (t.kind == ValueKind::Array && t.arrayLength >= 0);
+}
 
 inline constexpr std::int64_t kNoParamDefault =
     std::numeric_limits<std::int64_t>::min();

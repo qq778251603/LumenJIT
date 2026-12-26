@@ -114,8 +114,45 @@ inline bool isIntFamily(ValueKind k) {
   }
 }
 
+bool hasCInlineLayout(const Program &program) {
+  for (const StructInfo &s : program.structs) {
+    if (s.isUnion) {
+      return true;
+    }
+    for (const FieldInfo &f : s.fields) {
+      if (f.isBitfield || isInlineAggregate(f.type)) {
+        return true;
+      }
+    }
+  }
+  for (const GlobalInfo &g : program.globals) {
+    if (g.type.kind == ValueKind::Array && g.type.arrayLength >= 0) {
+      return true;
+    }
+  }
+  for (const FunctionInfo &fn : program.functions) {
+    std::size_t pos = 0;
+    while (pos < fn.code.size()) {
+      Op op = static_cast<Op>(fn.code[pos]);
+      if (op == Op::MakeFixedArray || op == Op::BitFieldLoad ||
+          op == Op::BitFieldStore) {
+        return true;
+      }
+      std::size_t len = instructionLength(fn.code, pos);
+      if (len == 0) {
+        break;
+      }
+      pos += len;
+    }
+  }
+  return false;
+}
+
 bool supported(const Program &program, const FunctionInfo &fn,
                std::unordered_set<std::int32_t> &active) {
+  if (hasCInlineLayout(program)) {
+    return false;
+  }
   std::size_t pos = 0;
   while (pos < fn.code.size()) {
     Op op = static_cast<Op>(fn.code[pos]);
@@ -3757,6 +3794,10 @@ bool compileFunction(const Program &program, const FunctionInfo &fn,
             break;
           }
         }
+
+        if (sig.ret.kind == ValueKind::Struct) {
+          tramp = nullptr;
+        }
       }
       Label nativeDone = a.new_label();
       Label nativeSlow = a.new_label();
@@ -3868,7 +3909,8 @@ bool compileFunction(const Program &program, const FunctionInfo &fn,
 #endif
 }
 
-NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt) {
+NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt,
+                             bool sret) {
   asmjit::CodeHolder code;
   if (code.init(rt.environment()) != asmjit::kErrorOk) {
     return nullptr;
@@ -3879,6 +3921,8 @@ NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt) {
 
   const Gp gp[4] = {rcx, rdx, r8, r9};
   const Vec xs[4] = {xmm0, xmm1, xmm2, xmm3};
+
+  const std::int32_t shift = sret ? 1 : 0;
   const std::size_t named =
       sig.variadic ? (sig.namedParams < sig.params.size() ? sig.namedParams
                                                           : sig.params.size())
@@ -3889,21 +3933,22 @@ NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt) {
   std::vector<std::int32_t> placeStack(sig.params.size(), -1);
   std::size_t stackSeq = 0;
   for (std::size_t i = 0; i < sig.params.size(); ++i) {
+    const std::size_t slot = i + static_cast<std::size_t>(shift);
     ValueKind k = abiKind(sig.params[i]);
     bool isFloat = k == ValueKind::Float || k == ValueKind::Double;
     if (i < named) {
-      if (i < 4) {
+      if (slot < 4) {
         if (isFloat) {
-          placeXmm[i] = static_cast<std::int32_t>(i);
+          placeXmm[i] = static_cast<std::int32_t>(slot);
         } else {
-          placeGp[i] = static_cast<std::int32_t>(i);
+          placeGp[i] = static_cast<std::int32_t>(slot);
         }
       } else {
         placeStack[i] = static_cast<std::int32_t>(stackSeq++);
       }
     } else {
-      if (i < 4) {
-        placeGp[i] = static_cast<std::int32_t>(i);
+      if (slot < 4) {
+        placeGp[i] = static_cast<std::int32_t>(slot);
       } else {
         placeStack[i] = static_cast<std::int32_t>(stackSeq++);
       }
@@ -3922,69 +3967,76 @@ NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt) {
     if (placeStack[i] < 0) {
       continue;
     }
+    const std::int32_t aoff =
+        static_cast<std::int32_t>((i + static_cast<std::size_t>(shift)) * 8);
     ValueKind k = abiKind(sig.params[i]);
     Mem dst = qword_ptr(rsp, 32 + placeStack[i] * 8);
     if (k == ValueKind::Float) {
-      a.movsd(xmm5, qword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+      a.movsd(xmm5, qword_ptr(r10, aoff));
       a.cvtsd2ss(xmm5, xmm5);
       a.movd(eax, xmm5);
       a.mov(dst, rax);
     } else if (k == ValueKind::Double || k == ValueKind::Long ||
                k == ValueKind::Ptr) {
-      a.mov(rax, qword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+      a.mov(rax, qword_ptr(r10, aoff));
       a.mov(dst, rax);
     } else {
-      a.mov(eax, dword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+      a.mov(eax, dword_ptr(r10, aoff));
       a.mov(dst, rax);
     }
   }
 
   for (std::size_t i = 0; i < sig.params.size(); ++i) {
+    const std::int32_t aoff =
+        static_cast<std::int32_t>((i + static_cast<std::size_t>(shift)) * 8);
     ValueKind k = abiKind(sig.params[i]);
     if (placeGp[i] >= 0) {
       if (i >= named || k == ValueKind::Long || k == ValueKind::Ptr) {
 
-        a.mov(gp[placeGp[i]], qword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+        a.mov(gp[placeGp[i]], qword_ptr(r10, aoff));
       } else {
-        a.mov(gp[placeGp[i]], dword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+        a.mov(gp[placeGp[i]], dword_ptr(r10, aoff));
       }
     } else if (placeXmm[i] >= 0) {
       if (k == ValueKind::Float) {
-        a.movsd(xs[placeXmm[i]],
-                qword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+        a.movsd(xs[placeXmm[i]], qword_ptr(r10, aoff));
         a.cvtsd2ss(xs[placeXmm[i]], xs[placeXmm[i]]);
       } else {
-        a.movq(xs[placeXmm[i]],
-               qword_ptr(r10, static_cast<std::int32_t>(i * 8)));
+        a.movq(xs[placeXmm[i]], qword_ptr(r10, aoff));
       }
     }
+  }
+  if (sret) {
+    a.mov(rcx, qword_ptr(r10, 0));
   }
 
   a.xor_(eax, eax);
   a.call(r11);
   a.add(rsp, total);
 
-  switch (abiKind(sig.ret)) {
-  case ValueKind::Double:
-    a.movq(rax, xmm0);
-    break;
-  case ValueKind::Float:
-    a.cvtss2sd(xmm0, xmm0);
-    a.movq(rax, xmm0);
-    break;
-  case ValueKind::Byte:
-  case ValueKind::Bool:
-    a.movzx(eax, al);
-    break;
-  case ValueKind::Short:
-    a.movsx(eax, ax);
-    a.movsxd(rax, eax);
-    break;
-  case ValueKind::Int:
-    a.movsxd(rax, eax);
-    break;
-  default:
-    break;
+  if (!sret) {
+    switch (abiKind(sig.ret)) {
+    case ValueKind::Double:
+      a.movq(rax, xmm0);
+      break;
+    case ValueKind::Float:
+      a.cvtss2sd(xmm0, xmm0);
+      a.movq(rax, xmm0);
+      break;
+    case ValueKind::Byte:
+    case ValueKind::Bool:
+      a.movzx(eax, al);
+      break;
+    case ValueKind::Short:
+      a.movsx(eax, ax);
+      a.movsxd(rax, eax);
+      break;
+    case ValueKind::Int:
+      a.movsxd(rax, eax);
+      break;
+    default:
+      break;
+    }
   }
   a.ret();
   NativeTramp fn = nullptr;

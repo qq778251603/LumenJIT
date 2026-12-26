@@ -10,7 +10,7 @@
 #define lvm std::vector<unsigned char>
 
 namespace lumen {
-
+  
 // Arrays are uniformly represented as std::vector<T>* at the host ABI layer:
 //   int[]    -> std::vector<int>*
 //   string[] -> std::vector<const char*>*

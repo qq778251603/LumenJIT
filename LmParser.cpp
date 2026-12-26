@@ -84,8 +84,58 @@ std::uint32_t typeSize(const TypeRef &t) {
   }
 }
 
-std::uint32_t typeAlign(const TypeRef &t) {
+std::uint32_t typeAlign(const TypeRef &t, const Program *prog = nullptr,
+                        int depth = 0) {
+  if (t.kind == ValueKind::Struct && prog != nullptr && depth < 16 &&
+      t.structId >= 0 &&
+      static_cast<std::size_t>(t.structId) < prog->structs.size()) {
+    std::uint32_t a = 1;
+    for (const FieldInfo &f :
+         prog->structs[static_cast<std::size_t>(t.structId)].fields) {
+      a = std::max(a, typeAlign(f.type, prog, depth + 1));
+    }
+    return a;
+  }
+  if (t.kind == ValueKind::Array && t.arrayLength >= 0 && t.element) {
+
+    return typeAlign(*t.element, prog, depth + 1);
+  }
   return std::min(typeSize(t), std::uint32_t(8));
+}
+
+std::uint32_t cSizeOf(const TypeRef &t, const Program *prog = nullptr,
+                      int depth = 0) {
+  if (t.kind == ValueKind::Array && t.arrayLength >= 0 && t.element &&
+      depth < 16) {
+    std::uint32_t es = cSizeOf(*t.element, prog, depth + 1);
+    return static_cast<std::uint32_t>(t.arrayLength) * es;
+  }
+  if (t.kind == ValueKind::Struct && prog != nullptr && depth < 16 &&
+      t.structId >= 0 &&
+      static_cast<std::size_t>(t.structId) < prog->structs.size()) {
+    return prog->structs[static_cast<std::size_t>(t.structId)].size;
+  }
+  return typeSize(t);
+}
+
+inline bool isBitfieldType(ValueKind k) {
+  switch (runtimeKind(k)) {
+  case ValueKind::Byte:
+  case ValueKind::Bool:
+  case ValueKind::UByte:
+  case ValueKind::Short:
+  case ValueKind::UShort:
+  case ValueKind::WChar:
+  case ValueKind::Int:
+  case ValueKind::UInt:
+  case ValueKind::Long:
+  case ValueKind::ULong:
+  case ValueKind::LongLong:
+  case ValueKind::ULongLong:
+    return true;
+  default:
+    return false;
+  }
 }
 
 bool isPrimitiveKeyword(const std::string &s) {
@@ -440,6 +490,9 @@ struct LValue {
   std::string moduleName;
   std::string moduleSymbol;
   bool libraryData = false;
+  bool isBitfield = false;
+  std::uint8_t bitOffset = 0;
+  std::uint8_t bitWidth = 0;
   std::vector<std::uint8_t> prefix;
 };
 
@@ -1537,7 +1590,7 @@ private:
     }
   }
 
-  void parseStructDeclaration(std::size_t &p) {
+  void parseStructDeclaration(std::size_t &p, bool isUnion = false) {
     const bool isClass = at("class", p);
     ++p;
     std::string name = tok(p++);
@@ -1546,6 +1599,7 @@ private:
     }
     std::int32_t id = getOrCreateStruct(name);
     program_.structs[static_cast<std::size_t>(id)].isClass = isClass;
+    program_.structs[static_cast<std::size_t>(id)].isUnion = isUnion;
     if (at(":", p)) {
       ++p;
       std::string baseName = tok(p++);
@@ -1991,8 +2045,8 @@ private:
 
   void collectDeclarations() {
     while (pos_ < tokens_.size() && !fatal_) {
-      if (at("struct", pos_) || at("class", pos_)) {
-        parseStructDeclaration(pos_);
+      if (at("struct", pos_) || at("class", pos_) || at("union", pos_)) {
+        parseStructDeclaration(pos_, at("union", pos_));
       } else if (at("using", pos_)) {
         parseUsing(pos_);
       } else if (at("typedef", pos_)) {
@@ -2523,10 +2577,17 @@ private:
         needsVptr = true;
       }
     }
+    if (info.isUnion) {
+      needsVptr = false;
+    }
     info.hasVptr = needsVptr;
     std::uint32_t size = needsVptr ? 8 : 0;
     std::uint32_t maxAlign = needsVptr ? 8 : 1;
-    if (info.baseId >= 0) {
+    if (info.isUnion) {
+      size = 0;
+      maxAlign = 1;
+    }
+    if (info.baseId >= 0 && !info.isUnion) {
       const StructInfo &base =
           program_.structs[static_cast<std::size_t>(info.baseId)];
       info.fields = base.fields;
@@ -2538,8 +2599,16 @@ private:
     if (pendingIt == pendingStructs_.end()) {
 
       for (const FieldInfo &f : info.fields) {
-        size = std::max(size, f.offset + typeSize(f.type));
-        maxAlign = std::max(maxAlign, typeAlign(f.type));
+        std::uint32_t fsz =
+            f.isBitfield
+                ? (static_cast<std::uint32_t>(f.bitOffset) + f.bitWidth + 7) / 8
+                : cSizeOf(f.type, &program_);
+        if (info.isUnion) {
+          size = std::max(size, fsz);
+        } else {
+          size = std::max(size, f.offset + fsz);
+        }
+        maxAlign = std::max(maxAlign, typeAlign(f.type, &program_));
       }
       info.size = alignUp(size, maxAlign);
       return;
@@ -2549,6 +2618,17 @@ private:
 
     AccessLevel currentAccess =
         info.isClass ? AccessLevel::Private : AccessLevel::Public;
+
+    std::uint32_t bfUnitBase = 0;
+    std::uint32_t bfUnitSize = 0;
+    std::uint32_t bfUsed = 0;
+    auto flushBitfield = [&]() {
+      if (bfUnitSize > 0) {
+        size = std::max(size, bfUnitBase + bfUnitSize);
+        bfUnitSize = 0;
+        bfUsed = 0;
+      }
+    };
     while (p < end && !fatal_) {
       if ((tok(p) == "public" || tok(p) == "protected" ||
            tok(p) == "private") &&
@@ -2632,22 +2712,119 @@ private:
         if (fatal_) {
           return;
         }
+        const std::uint32_t tAlign = typeAlign(t, &program_);
+        const std::uint32_t tSize = cSizeOf(t, &program_);
         while (!fatal_) {
-          std::string fieldName = tok(p++);
-          if (fatal_) {
-            return;
+
+          bool named = !at(":", p);
+          std::string fieldName;
+          if (named) {
+            fieldName = tok(p++);
+            if (fatal_) {
+              return;
+            }
           }
-          FieldInfo field;
-          field.name = fieldName;
-          field.type = t;
-          field.offset = alignUp(size, typeAlign(t));
-          field.access = currentAccess;
-          if (!parseFieldDefault(p, field)) {
-            return;
+          bool isBit = false;
+          std::uint32_t width = 0;
+          if (at(":", p)) {
+            ++p;
+            if (!isBitfieldType(t.kind)) {
+              fail("bitfield requires an integer type", p - 1);
+              return;
+            }
+            if (!isNumberToken(tok(p))) {
+              fail("expected constant bitfield width", p);
+              return;
+            }
+            std::int64_t w = parseInt64(tok(p));
+            ++p;
+            if (w < 0 || w > 64) {
+              fail("invalid bitfield width", p - 1);
+              return;
+            }
+            width = static_cast<std::uint32_t>(w);
+            isBit = true;
           }
-          info.fields.push_back(field);
-          size = field.offset + typeSize(t);
-          maxAlign = std::max(maxAlign, typeAlign(t));
+          if (isBit) {
+            const std::uint32_t unitSize = typeSize(t);
+            const std::uint32_t unitBits = unitSize * 8;
+            if (width > unitBits) {
+              fail("bitfield width exceeds its type", p - 1);
+              return;
+            }
+            if (width == 0 && named) {
+              fail("zero-width named bitfield", p - 1);
+              return;
+            }
+            maxAlign = std::max(maxAlign, tAlign);
+            if (info.isUnion) {
+              if (named && width > 0) {
+                FieldInfo field;
+                field.name = fieldName;
+                field.type = t;
+                field.offset = 0;
+                field.access = currentAccess;
+                field.isBitfield = true;
+                field.bitOffset = 0;
+                field.bitWidth = static_cast<std::uint8_t>(width);
+                info.fields.push_back(field);
+              }
+              size = std::max(size, unitSize);
+            } else if (width == 0) {
+
+              flushBitfield();
+              size = alignUp(size, tAlign);
+            } else if (bfUnitSize == unitSize && bfUsed + width <= unitBits) {
+              if (named) {
+                FieldInfo field;
+                field.name = fieldName;
+                field.type = t;
+                field.offset = bfUnitBase;
+                field.access = currentAccess;
+                field.isBitfield = true;
+                field.bitOffset = static_cast<std::uint8_t>(bfUsed);
+                field.bitWidth = static_cast<std::uint8_t>(width);
+                info.fields.push_back(field);
+              }
+              bfUsed += width;
+            } else {
+
+              flushBitfield();
+              const std::uint32_t base = alignUp(size, tAlign);
+              bfUnitBase = base;
+              bfUnitSize = unitSize;
+              bfUsed = width;
+              if (named) {
+                FieldInfo field;
+                field.name = fieldName;
+                field.type = t;
+                field.offset = base;
+                field.access = currentAccess;
+                field.isBitfield = true;
+                field.bitOffset = 0;
+                field.bitWidth = static_cast<std::uint8_t>(width);
+                info.fields.push_back(field);
+              }
+              size = base + unitSize;
+            }
+          } else {
+            flushBitfield();
+            FieldInfo field;
+            field.name = fieldName;
+            field.type = t;
+            field.offset = info.isUnion ? 0 : alignUp(size, tAlign);
+            field.access = currentAccess;
+            if (!parseFieldDefault(p, field)) {
+              return;
+            }
+            info.fields.push_back(field);
+            if (info.isUnion) {
+              size = std::max(size, tSize);
+            } else {
+              size = field.offset + tSize;
+            }
+            maxAlign = std::max(maxAlign, tAlign);
+          }
           if (at(",", p)) {
             ++p;
             continue;
@@ -2671,6 +2848,7 @@ private:
     if (fatal_) {
       return;
     }
+    flushBitfield();
     info.size = alignUp(size, maxAlign);
   }
 
@@ -3071,9 +3249,17 @@ private:
       break;
     case LValue::Kind::Field:
       emitPrefix(lv);
-      op(Op::FieldLoad);
-      typeOperand(lv.type);
-      u32(lv.offset);
+      if (lv.isBitfield) {
+        op(Op::BitFieldLoad);
+        typeOperand(lv.type);
+        u32(lv.offset);
+        u8(lv.bitOffset);
+        u8(lv.bitWidth);
+      } else {
+        op(Op::FieldLoad);
+        typeOperand(lv.type);
+        u32(lv.offset);
+      }
       break;
     case LValue::Kind::Index:
       emitPrefix(lv);
@@ -3120,9 +3306,17 @@ private:
       typeOperand(lv.type);
       break;
     case LValue::Kind::Field:
-      op(Op::FieldStore);
-      typeOperand(lv.type);
-      u32(lv.offset);
+      if (lv.isBitfield) {
+        op(Op::BitFieldStore);
+        typeOperand(lv.type);
+        u32(lv.offset);
+        u8(lv.bitOffset);
+        u8(lv.bitWidth);
+      } else {
+        op(Op::FieldStore);
+        typeOperand(lv.type);
+        u32(lv.offset);
+      }
       break;
     case LValue::Kind::Index:
       op(Op::IndexStore);
@@ -3162,6 +3356,10 @@ private:
       return;
     }
     if (lv.kind == LValue::Kind::Field) {
+      if (lv.isBitfield) {
+        fail("cannot take address of a bitfield");
+        return;
+      }
 
       emitPrefix(lv);
       op(Op::FieldAddress);
@@ -4746,9 +4944,30 @@ private:
         return ExprResult{};
       }
       TypeRef t;
-      if (isTypeStart(tok(p)) && at(")", p + 1)) {
-        t = parseType(p);
-      } else {
+      bool parsedType = false;
+      if (isTypeStart(tok(p))) {
+
+        std::size_t tryP = p;
+        const bool savedFatal = fatal_;
+        const bool savedHadError = hadError_;
+        const std::string savedErr = errStream_.str();
+        const auto savedAngles = pendingCloseAngles_;
+        errStream_.str("");
+        errStream_.clear();
+        fatal_ = false;
+        TypeRef tryType = parseType(tryP);
+        if (!fatal_ && at(")", tryP)) {
+          t = tryType;
+          p = tryP;
+          parsedType = true;
+        }
+        fatal_ = savedFatal;
+        hadError_ = savedHadError;
+        errStream_.str(savedErr);
+        errStream_.clear();
+        pendingCloseAngles_ = savedAngles;
+      }
+      if (!parsedType) {
         ExprResult r = asValue(parseExpression(p));
         t = r.type;
         if (r.producesValue) {
@@ -4759,12 +4978,18 @@ private:
       if (fatal_) {
         return ExprResult{};
       }
-      std::int64_t size = typeSize(t);
-      if (t.kind == ValueKind::Struct && t.structId >= 0 &&
-          static_cast<std::size_t>(t.structId) < program_.structs.size()) {
-        ensureStructLayout(t.structId);
-        size = program_.structs[static_cast<std::size_t>(t.structId)].size;
-      }
+      std::function<void(const TypeRef &)> ensureLayout =
+          [&](const TypeRef &ty) {
+            if (ty.kind == ValueKind::Struct && ty.structId >= 0 &&
+                static_cast<std::size_t>(ty.structId) <
+                    program_.structs.size()) {
+              ensureStructLayout(ty.structId);
+            } else if (ty.element) {
+              ensureLayout(*ty.element);
+            }
+          };
+      ensureLayout(t);
+      std::int64_t size = cSizeOf(t, &program_);
       emitPushConstIndex(addIntConstant(size));
       return makeValue(TypeRef(ValueKind::Int));
     }
@@ -5065,8 +5290,8 @@ private:
       LValue lv;
       lv.kind = LValue::Kind::Global;
       lv.index = global->second;
-      return makeLValue(
-          program_.globals[static_cast<std::size_t>(lv.index)].type, lv);
+      lv.type = program_.globals[static_cast<std::size_t>(lv.index)].type;
+      return makeLValue(lv.type, lv);
     }
     if (funcsByName_.count(s) != 0) {
       ++p;
@@ -5598,6 +5823,9 @@ private:
             lv.kind = LValue::Kind::Field;
             lv.type = field->type;
             lv.offset = field->offset;
+            lv.isBitfield = field->isBitfield;
+            lv.bitOffset = field->bitOffset;
+            lv.bitWidth = field->bitWidth;
             lv.prefix = takePrefix(baseStart);
             e = makeLValue(field->type, lv);
           }
@@ -6464,21 +6692,38 @@ private:
           fail("too many initializers for '" + typeName(type) + "'", p);
           return true;
         }
-        op(Op::Dup);
-        ExprResult value = asValue(parseExpression(p));
-        if (fatal_) {
-          return true;
+        const FieldInfo &fi = info.fields[index];
+        if (isInlineAggregate(fi.type) && !fi.isBitfield && at("{", p)) {
+
+          std::size_t addrStart = code_->size();
+          op(Op::Dup);
+          op(Op::FieldAddress);
+          u32(fi.offset);
+          LValue sub;
+          sub.kind = LValue::Kind::Deref;
+          sub.type = fi.type;
+          sub.prefix = takePrefix(addrStart);
+          parseAggregateInit(sub, fi.type, p);
+          if (fatal_) {
+            return true;
+          }
+        } else {
+          op(Op::Dup);
+          ExprResult value = asValue(parseExpression(p));
+          if (fatal_) {
+            return true;
+          }
+          if (!valueCompatible(fi.type, value.type)) {
+            fail("cannot initialize field '" + fi.name + "' with '" +
+                     typeName(value.type) + "'",
+                 p);
+            return true;
+          }
+          convertStreamedValue(value, fi.type);
+          op(Op::FieldStore);
+          typeOperand(fi.type);
+          u32(fi.offset);
         }
-        if (!valueCompatible(info.fields[index].type, value.type)) {
-          fail("cannot initialize field '" + info.fields[index].name +
-                   "' with '" + typeName(value.type) + "'",
-               p);
-          return true;
-        }
-        convertStreamedValue(value, info.fields[index].type);
-        op(Op::FieldStore);
-        typeOperand(info.fields[index].type);
-        u32(info.fields[index].offset);
         ++index;
         if (!at(",", p)) {
           break;
@@ -6489,7 +6734,7 @@ private:
       op(Op::Pop);
       return true;
     }
-    if (type.kind == ValueKind::Array && at("{", p)) {
+    if (type.kind == ValueKind::Array && type.arrayLength < 0 && at("{", p)) {
       ExprResult value = parseArrayLiteral(p, &type);
       if (fatal_) {
         return true;
@@ -6497,6 +6742,63 @@ private:
       convertStreamedValue(value, type);
       emitCloneValue(type);
       emitStore(lv);
+      return true;
+    }
+    if (type.kind == ValueKind::Array && type.arrayLength >= 0 && at("{", p)) {
+
+      expect("{", p);
+      emitAddressOf(lv);
+      if (!type.element) {
+        return true;
+      }
+      const TypeRef &elem = *type.element;
+      std::int64_t index = 0;
+      while (!at("}", p) && !fatal_) {
+        if (index >= type.arrayLength) {
+          fail("too many initializers for '" + typeName(type) + "'", p);
+          return true;
+        }
+        if (isInlineAggregate(elem) && at("{", p)) {
+
+          std::size_t addrStart = code_->size();
+          op(Op::Dup);
+          emitPushConstIndex(addIntConstant(index));
+          op(Op::IndexAddress);
+          typeOperand(elem);
+          LValue sub;
+          sub.kind = LValue::Kind::Deref;
+          sub.type = elem;
+          sub.prefix = takePrefix(addrStart);
+          parseAggregateInit(sub, elem, p);
+          if (fatal_) {
+            return true;
+          }
+        } else {
+          op(Op::Dup);
+          emitPushConstIndex(addIntConstant(index));
+          ExprResult value = asValue(parseExpression(p));
+          if (fatal_) {
+            return true;
+          }
+          if (!valueCompatible(elem, value.type)) {
+            fail("cannot initialize element " + std::to_string(index) +
+                     " of '" + typeName(type) + "' with '" +
+                     typeName(value.type) + "'",
+                 p);
+            return true;
+          }
+          convertStreamedValue(value, elem);
+          op(Op::IndexStore);
+          typeOperand(elem);
+        }
+        ++index;
+        if (!at(",", p)) {
+          break;
+        }
+        ++p;
+      }
+      expect("}", p);
+      op(Op::Pop);
       return true;
     }
     return false;
@@ -8959,6 +9261,10 @@ std::size_t instructionLength(const std::vector<std::uint8_t> &code,
   case Op::FieldStore:
     p += typeOperandLength(code, p) + 4;
     break;
+  case Op::BitFieldLoad:
+  case Op::BitFieldStore:
+    p += typeOperandLength(code, p) + 4 + 2;
+    break;
   default:
     break;
   }
@@ -8998,7 +9304,7 @@ std::vector<std::uint8_t> serializeProgram(const Program &program) {
   w.u8('L');
   w.u8('V');
   w.u8('M');
-  w.u8('2');
+  w.u8('3');
 
   w.u32(static_cast<std::uint32_t>(program.constants.size()));
   for (const Constant &c : program.constants) {
@@ -9027,7 +9333,7 @@ std::vector<std::uint8_t> serializeProgram(const Program &program) {
   for (const StructInfo &s : program.structs) {
     w.str(s.name);
     w.i32(s.baseId);
-    w.u8((s.isClass ? 1 : 0) | (s.hasVptr ? 2 : 0));
+    w.u8((s.isClass ? 1 : 0) | (s.hasVptr ? 2 : 0) | (s.isUnion ? 4 : 0));
     w.u32(s.size);
     w.i32(s.ctorFunc);
     w.i32(s.dtorFunc);
@@ -9042,6 +9348,11 @@ std::vector<std::uint8_t> serializeProgram(const Program &program) {
       w.f64(f.defaultDouble);
       w.str(f.defaultString);
       w.u8(static_cast<std::uint8_t>(f.access));
+      w.u8(f.isBitfield ? 1 : 0);
+      if (f.isBitfield) {
+        w.u8(f.bitOffset);
+        w.u8(f.bitWidth);
+      }
     }
     w.u32(static_cast<std::uint32_t>(s.methods.size()));
     for (const auto &m : s.methods) {
@@ -9126,9 +9437,10 @@ std::vector<std::uint8_t> serializeProgram(const Program &program) {
 bool deserializeProgram(const std::vector<std::uint8_t> &data,
                         Program &program) {
   if (data.size() < 4 || data[0] != 'L' || data[1] != 'V' || data[2] != 'M' ||
-      data[3] != '2') {
+      (data[3] != '2' && data[3] != '3')) {
     return false;
   }
+  const bool v3 = data[3] >= '3';
   ByteReader r(data, 4);
   Program p;
 
@@ -9166,6 +9478,9 @@ bool deserializeProgram(const std::vector<std::uint8_t> &data,
     std::uint8_t structFlags = r.u8();
     s.isClass = (structFlags & 1) != 0;
     s.hasVptr = (structFlags & 2) != 0;
+    if (v3) {
+      s.isUnion = (structFlags & 4) != 0;
+    }
     s.size = r.u32();
     s.ctorFunc = r.i32();
     s.dtorFunc = r.i32();
@@ -9181,6 +9496,13 @@ bool deserializeProgram(const std::vector<std::uint8_t> &data,
       f.defaultDouble = r.f64();
       f.defaultString = r.str();
       f.access = static_cast<AccessLevel>(r.u8());
+      if (v3) {
+        f.isBitfield = r.u8() != 0;
+        if (f.isBitfield) {
+          f.bitOffset = r.u8();
+          f.bitWidth = r.u8();
+        }
+      }
       s.fields.push_back(f);
     }
     std::uint32_t methodCount = r.u32();

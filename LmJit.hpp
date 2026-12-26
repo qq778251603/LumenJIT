@@ -20,7 +20,8 @@ using NativeTrampStd = std::int64_t(__stdcall *)(void *target,
 #else
 using NativeTrampStd = NativeTramp;
 #endif
-NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt);
+NativeTramp buildNativeTramp(const NativeSig &sig, asmjit::JitRuntime &rt,
+                             bool sret = false);
 
 struct JitValue {
   std::int64_t raw = 0;
